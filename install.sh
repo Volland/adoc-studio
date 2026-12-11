@@ -21,7 +21,7 @@ DEPS=0 COPY=0 PDF_DIAGRAMS=1
 for a in "$@"; do
   case "$a" in
     --deps) DEPS=1 ;; --copy) COPY=1 ;; --no-pdf-diagrams) PDF_DIAGRAMS=0 ;;
-    -h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
   esac
 done

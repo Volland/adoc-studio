@@ -46,7 +46,7 @@ die() { echo "adoc: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "'$1' not found in PATH (see: adoc-studio install.sh)"; }
 need_file() { [[ -n "${1:-}" && -f "$1" ]] || die "no such file: ${1:-<none>}"; }
 abspath() { (cd "$(dirname "$1")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$1")"); }
-usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; }
 
 # ---------------------------------------------------------------- writing
 

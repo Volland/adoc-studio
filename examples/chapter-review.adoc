@@ -1,0 +1,12 @@
+== Review rounds with eddie
+
+When an editor sends back an annotated PDF, map it onto this source:
+
+[source,shell]
+----
+eddie open examples/showcase.adoc showcase.annotated.pdf
+eddie list examples/showcase.adoc
+----
+
+Then press kbd:[Space] kbd:[A] kbd:[e] in Helix to list the marks, or
+kbd:[Space] kbd:[A] kbd:[t] for eddie's full-screen browser in a floating pane.

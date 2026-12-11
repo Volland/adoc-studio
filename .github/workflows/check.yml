@@ -1,0 +1,33 @@
+name: check
+on: [push, pull_request]
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        run: shellcheck -S warning bin/adoc install.sh uninstall.sh
+      - name: Python syntax
+        run: python3 -m py_compile bin/adoc-live
+      - name: Ruby syntax
+        run: for f in share/*.rb; do ruby -c "$f"; done
+      - name: Helix snippets are valid TOML
+        run: python3 -c "import tomllib; [tomllib.load(open(f, 'rb')) for f in ('helix/languages.toml', 'helix/keys.toml')]"
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Asciidoctor
+        run: sudo apt-get update -q && sudo apt-get install -yq asciidoctor
+      - name: Preview extension renders the showcase
+        run: |
+          asciidoctor -r ./share/mermaid_preview.rb -o /tmp/showcase.html examples/showcase.adoc
+          grep -q '<pre class="mermaid"' /tmp/showcase.html
+      - name: Grammar compiles
+        run: |
+          git clone -q https://github.com/cathaysia/tree-sitter-asciidoc /tmp/ts
+          git -C /tmp/ts checkout -q 73132b90bcce1ff45b396906ab86672d59c1f022
+          for g in asciidoc asciidoc_inline; do
+            src=/tmp/ts/tree-sitter-$g/src
+            cc -shared -fPIC -O2 -I"$src" "$src/parser.c" "$src/scanner.c" -o /tmp/$g.so
+          done

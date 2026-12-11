@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""adoc-live: live-reloading AsciiDoc preview server (stdlib only).
+
+Started on demand by `adoc preview`. One server on 127.0.0.1 serves any
+number of documents. Each page polls /v for the source's change stamp
+(the file plus everything it include::s); when you save, the next request
+re-renders with asciidoctor and the page reloads at the same scroll spot.
+
+Every URL carries a random token (kept in a 0600 file) so other local
+web pages can't use the server. It exits after IDLE_SECS without polls.
+"""
+import hashlib, html, json, os, re, secrets, signal, subprocess, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+PORT = int(os.environ.get("ADOC_LIVE_PORT", "35729"))
+IDLE_SECS = 30 * 60
+CACHE_ROOT = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser(
+    "~/Library/Caches" if sys.platform == "darwin" else "~/.cache")
+CACHE = os.path.join(CACHE_ROOT, "adoc-preview")
+STATE = os.path.join(CACHE, "live.json")
+SHARE = os.environ.get("ADOC_SHARE") or os.path.expanduser("~/.local/share/adoc-live")
+MERMAID_RB = os.path.join(SHARE, "mermaid_preview.rb")   # [mermaid] -> <pre class="mermaid">
+MERMAID_JS = os.path.join(SHARE, "mermaid.min.js")       # drawn in the browser, offline
+INCLUDE_RE = re.compile(r"^include::([^\[\]]+)\[")
+ATTR_RE = re.compile(r"^:([\w-]+)!?:[ \t]*(.*?)\s*$")
+IMAGE_RE = re.compile(r"(?<![\w:])image::?([^\s\[\]]+)\[")
+ATTR_REF_RE = re.compile(r"\{([\w-]+)\}")
+
+TOKEN = secrets.token_urlsafe(16)
+last_poll = {}           # path -> time of last poll from a browser tab
+rendered = {}            # path -> (stamp, html)
+lock = threading.Lock()
+last_activity = time.time()
+
+MERMAID_TAG = """
+<style>
+.adoc-live-mermaid .content { overflow-x: auto; }
+.adoc-live-mermaid .content > svg { max-width: 100%%; height: auto; }
+.adoc-live-mermaid-err { border-left: 4px solid #c33; background: #fdecea; color: #611a15;
+  padding: 6px 10px; font: 12px monospace; white-space: pre-wrap; margin-bottom: .5em; }
+</style>
+<script src="/mermaid.js?t=%s"></script>
+<script>
+(async () => {
+  if (!window.mermaid) return;
+  const els = [...document.querySelectorAll("pre.mermaid")];
+  const theme = (els[0] && els[0].dataset.theme) || "neutral";   // from :mermaid-theme:
+  mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme });
+  for (const [i, el] of els.entries()) {
+    const id = "adoc-mmd-" + i, src = el.textContent;
+    try {
+      const { svg } = await mermaid.render(id, src);
+      const box = document.createElement("div"); box.innerHTML = svg;
+      el.replaceWith(box.firstElementChild || box);
+    } catch (e) {
+      document.getElementById("d" + id)?.remove();   // mermaid's leftover temp node
+      const err = document.createElement("div"); err.className = "adoc-live-mermaid-err";
+      err.textContent = "Mermaid error: " + (e && e.message ? e.message : e);
+      el.before(err);
+    }
+  }
+  // Diagrams change the page height: restore the scroll spot again after drawing.
+  if (window.__adocY != null) window.scrollTo(0, window.__adocY);
+})();
+</script>
+"""
+
+RELOAD_JS = """
+<script>
+(() => {
+  const k = "adoc-live-scroll:" + location.search;
+  const y = sessionStorage.getItem(k);
+  if (y !== null) { window.__adocY = +y; window.scrollTo(0, +y); sessionStorage.removeItem(k); }
+  let stamp = %s, down = false;
+  async function tick() {
+    try {
+      const r = await fetch("/v" + location.search, {cache: "no-store"});
+      const s = await r.text();
+      if (down) { down = false; document.getElementById("adoc-live-off")?.remove(); }
+      if (s !== stamp) { sessionStorage.setItem(k, window.scrollY); location.reload(); return; }
+    } catch (e) {
+      if (!down) { down = true; const d = document.createElement("div"); d.id = "adoc-live-off";
+        d.textContent = "preview server stopped. Run Space A p again";
+        d.style.cssText = "position:fixed;top:0;right:0;background:#c33;color:#fff;padding:4px 10px;font:12px sans-serif;z-index:9999";
+        document.body.appendChild(d); }
+    }
+    setTimeout(tick, 600);
+  }
+  setTimeout(tick, 600);
+})();
+</script>
+"""
+
+
+def deps(root):
+    """Files the preview depends on: the document, its include::s (recursive)
+    and every local image they reference. Walks in document order so
+    :imagesdir: and other {attributes} resolve as asciidoctor does: images
+    are relative to the main document's folder + imagesdir. Missing images
+    are listed too, so creating one also triggers a refresh."""
+    root = os.path.realpath(root)
+    docdir = os.path.dirname(root)
+    attrs = {"docdir": docdir, "imagesdir": ""}
+    seen = set()
+
+    def sub(v):
+        return ATTR_REF_RE.sub(lambda m: attrs.get(m.group(1), m.group(0)), v)
+
+    def local(t):
+        return "://" not in t and not t.startswith("data:") and "{" not in t
+
+    def walk(path):
+        path = os.path.realpath(path)
+        if path in seen or not os.path.isfile(path):
+            return
+        seen.add(path)
+        try:
+            lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+        except OSError:
+            return
+        base = os.path.dirname(path)
+        for line in lines:
+            if line.startswith("//"):
+                continue
+            m = ATTR_RE.match(line)
+            if m:
+                attrs[m.group(1)] = sub(m.group(2))
+                continue
+            m = INCLUDE_RE.match(line)
+            if m:
+                t = sub(m.group(1).strip())
+                if local(t):
+                    walk(os.path.join(base, t))
+                continue
+            for t in IMAGE_RE.findall(line):
+                t = sub(t)
+                if local(t):
+                    seen.add(os.path.normpath(os.path.join(docdir, attrs["imagesdir"], t)))
+
+    walk(root)
+    return seen
+
+
+def stamp(path):
+    h = hashlib.sha1()
+    for p in sorted(deps(path)):
+        try:
+            st = os.stat(p)
+            h.update(f"{p}:{st.st_mtime_ns}:{st.st_size};".encode())
+        except OSError:
+            pass
+    return h.hexdigest()[:16]
+
+
+def render(path):
+    s = stamp(path)
+    with lock:
+        cached = rendered.get(path)
+        if cached and cached[0] == s:
+            return s, cached[1]
+    proc = subprocess.run(
+        ["asciidoctor", "-r", MERMAID_RB, "-a", "linkcss!", "-a", "webfonts!", "-a", "data-uri",
+         "-a", "allow-uri-read", "-B", os.path.dirname(path), "-o", "-", path],
+        capture_output=True, text=True)
+    out, err = proc.stdout, proc.stderr.strip()
+    if proc.returncode != 0 or not out:
+        out = ("<!DOCTYPE html><html><body style='font-family:sans-serif;padding:2em'>"
+               f"<h2>asciidoctor failed</h2><pre>{html.escape(err)}</pre></body></html>")
+        err = ""
+    if err:  # show warnings without breaking the page
+        banner = ("<pre style='position:sticky;top:0;z-index:9998;margin:0;padding:6px 10px;"
+                  "background:#fff3cd;color:#664d03;font:12px monospace;white-space:pre-wrap;"
+                  f"border-bottom:1px solid #e0c36c'>{html.escape(err)}</pre>")
+        out = re.sub(r"(<body[^>]*>)", lambda m: m.group(1) + banner, out, count=1)
+    js = RELOAD_JS % json.dumps(s)
+    if 'class="mermaid"' in out and os.path.isfile(MERMAID_JS):
+        js = (MERMAID_TAG % TOKEN) + js
+    out = out.replace("</body>", js + "</body>", 1) if "</body>" in out else out + js
+    with lock:
+        rendered[path] = (s, out)
+    return s, out
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, ctype="text/plain; charset=utf-8"):
+        b = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        global last_activity
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        if q.get("t", [""])[0] != TOKEN:
+            return self.send(403, "forbidden")
+        last_activity = time.time()
+        if u.path == "/mermaid.js":
+            try:
+                b = open(MERMAID_JS, "rb").read()
+            except OSError:
+                return self.send(404, "mermaid.js missing")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript; charset=utf-8")
+            self.send_header("Cache-Control", "max-age=86400")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+            return
+        if u.path == "/ping":
+            return self.send(200, "ok")
+        path = os.path.realpath(q.get("f", [""])[0])
+        if not path.lower().endswith((".adoc", ".asciidoc", ".asc")) or not os.path.isfile(path):
+            return self.send(404, "not an AsciiDoc file")
+        if u.path == "/v":
+            last_poll[path] = time.time()
+            return self.send(200, stamp(path))
+        if u.path == "/watching":  # is a browser tab polling this file?
+            return self.send(200, "1" if time.time() - last_poll.get(path, 0) < 3 else "0")
+        if u.path == "/render":    # warm the cache (called by `adoc preview`)
+            render(path)
+            return self.send(200, "ok")
+        if u.path == "/":
+            return self.send(200, render(path)[1], "text/html; charset=utf-8")
+        self.send(404, "not found")
+
+
+def idle_watchdog(server):
+    while True:
+        time.sleep(60)
+        if time.time() - last_activity > IDLE_SECS:
+            server.shutdown()
+            return
+
+
+def main():
+    os.makedirs(CACHE, exist_ok=True)
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+    fd = os.open(STATE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"port": PORT, "token": TOKEN, "pid": os.getpid()}, f)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    threading.Thread(target=idle_watchdog, args=(server,), daemon=True).start()
+    try:
+        server.serve_forever()
+    finally:
+        try:
+            if json.load(open(STATE)).get("pid") == os.getpid():
+                os.remove(STATE)
+        except (OSError, ValueError):
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

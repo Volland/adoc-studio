@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# adoc: AsciiDoc toolbox for Helix + Zellij + Claude Code. Works from any directory.
+#
+# Writing
+#   adoc [file]            open (or create from a template) a file in Helix
+#   adoc new [file]        same; a bare name goes to $ADOC_HOME (default ~/Documents/notes)
+#   adoc preview <file>    live HTML preview in the browser (reloads on every save)
+#   adoc pdf <file>        PDF next to the source (Mermaid diagrams included), then open it
+#   adoc lint <file>       Vale prose lint (a project .vale.ini wins over the global one)
+#   adoc stats <file>      words and reading time
+#
+# Studio (Zellij): Helix + terminal on the left, a stack of Claude Code panes on the right
+#   adoc studio [opts] [file|dir]
+#       -c N    Claude panes in the stack (default 1)
+#       -w PCT  width of the Claude column (default 40)
+#       -t PCT  height of the terminal under Helix (default 25)
+#       -p      also open the live preview
+#       -n      fresh session (kill an existing one for this folder first)
+#   adoc claude [N]        inside the studio: add N Claude panes to the stack
+#   adoc float             inside the studio: Claude Code in a floating pane
+#   adoc eddie [file]      inside the studio: eddie review browser in a floating pane
+#   adoc sessions          list studio sessions;  adoc kill [file|dir] to end one
+#
+# Env: ADOC_HOME, ADOC_AUTHOR, ADOC_EDITOR (hx), ADOC_CLAUDE (claude),
+#      ADOC_CLAUDE_HINT=0 to start Claude without the adoc-studio hint.
+set -euo pipefail
+
+VERSION="0.1.0"
+ADOC_HOME="${ADOC_HOME:-$HOME/Documents/notes}"
+EDITOR_CMD="${ADOC_EDITOR:-hx}"
+CLAUDE_CMD="${ADOC_CLAUDE:-claude}"
+
+if [[ "$(uname -s)" == Darwin ]]; then
+  CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/Library/Caches}"
+  VALE_GLOBAL="$HOME/Library/Application Support/vale/.vale.ini"
+  OPEN=(open)
+else
+  CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}"
+  VALE_GLOBAL="${XDG_CONFIG_HOME:-$HOME/.config}/vale/.vale.ini"
+  OPEN=(xdg-open)
+fi
+CACHE="$CACHE_ROOT/adoc-preview"
+SHARE="${ADOC_SHARE:-$HOME/.local/share/adoc-live}"
+
+die() { echo "adoc: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "'$1' not found in PATH (see: adoc-studio install.sh)"; }
+need_file() { [[ -n "${1:-}" && -f "$1" ]] || die "no such file: ${1:-<none>}"; }
+abspath() { (cd "$(dirname "$1")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$1")"); }
+usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# ---------------------------------------------------------------- writing
+
+template() {
+  local title author
+  title="$(basename "${1%.*}" | tr '_-' '  ')"
+  title="$(tr '[:lower:]' '[:upper:]' <<<"${title:0:1}")${title:1}"
+  author="${ADOC_AUTHOR:-$(git config --global user.name 2>/dev/null || id -F 2>/dev/null || whoami)}"
+  cat <<T
+= ${title}
+:author: ${author}
+:revdate: $(date +%Y-%m-%d)
+:toc:
+:icons: font
+:source-highlighter: rouge
+
+T
+}
+
+open_in_editor() {
+  local f="${1:-}"
+  if [[ -z "$f" ]]; then
+    mkdir -p "$ADOC_HOME"; f="$ADOC_HOME/$(date +%Y-%m-%d-%H%M).adoc"
+  elif [[ "$f" != */* && ! -e "$f" && "${NEW:-0}" == 1 ]]; then
+    mkdir -p "$ADOC_HOME"; f="$ADOC_HOME/$f"
+  fi
+  [[ "$f" == *.* ]] || f="$f.adoc"
+  if [[ ! -e "$f" ]]; then mkdir -p "$(dirname "$f")"; template "$f" > "$f"; fi
+  need "$EDITOR_CMD"
+  exec "$EDITOR_CMD" "$f:9999"   # land at the end of the file
+}
+
+live_get() {  # prints "port token" of the running preview server, or fails
+  local state="$CACHE/live.json" port token
+  [[ -f "$state" ]] || return 1
+  read -r port token < <(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print(d["port"],d["token"])' "$state") || return 1
+  curl -fs --max-time 1 "http://127.0.0.1:$port/ping?t=$token" >/dev/null || return 1
+  echo "$port $token"
+}
+
+cmd_preview() {
+  need_file "${1:-}"; need python3; need curl; need asciidoctor
+  mkdir -p "$CACHE"
+  local abs pt port token f base q
+  abs="$(abspath "$1")"
+  if ! pt="$(live_get)"; then
+    local live; live="$(command -v adoc-live || echo "$(dirname "$0")/adoc-live")"
+    nohup "$live" </dev/null >"$CACHE/live.log" 2>&1 &
+    for _ in $(seq 40); do sleep 0.1; pt="$(live_get)" && break; done
+    [[ -n "${pt:-}" ]] || die "preview server failed to start, see $CACHE/live.log"
+  fi
+  read -r port token <<<"$pt"
+  f="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))' "$abs")"
+  base="http://127.0.0.1:$port"; q="t=$token&f=$f"
+  curl -fs "$base/render?$q" >/dev/null || true
+  # A tab already polling this file refreshes itself; only open one if none is.
+  [[ "$(curl -fs "$base/watching?$q")" == 1 ]] || "${OPEN[@]}" "$base/?$q" >/dev/null 2>&1
+}
+
+cmd_pdf() {
+  need_file "${1:-}"; need asciidoctor-pdf
+  local out="${1%.*}.pdf" req=()
+  [[ -f "$SHARE/mermaid_pdf.rb" ]] && req=(-r "$SHARE/mermaid_pdf.rb")
+  asciidoctor-pdf ${req[@]+"${req[@]}"} -o "$out" "$1" && "${OPEN[@]}" "$out" >/dev/null 2>&1
+}
+
+cmd_lint() {
+  need_file "${1:-}"; need vale
+  local d cfg=()
+  d="$(cd "$(dirname "$1")" && pwd)"
+  # The global config is used unless a project config exists up the tree.
+  while [[ "$d" != "/" ]]; do
+    [[ -f "$d/.vale.ini" || -f "$d/_vale.ini" ]] && break
+    d="$(dirname "$d")"
+  done
+  [[ "$d" == "/" && -f "$VALE_GLOBAL" ]] && cfg=(--config "$VALE_GLOBAL")
+  vale ${cfg[@]+"${cfg[@]}"} --no-wrap --output=line "$1" || true
+}
+
+cmd_stats() {
+  need_file "${1:-}"
+  local w
+  w=$(grep -vE '^(//|:|\[|----|\.\.\.\.|====|\|===|include::|image::)' "$1" | wc -w | tr -d ' ')
+  echo "$w words · ~$(( (w + 237) / 238 )) min read"
+}
+
+# ---------------------------------------------------------------- studio
+
+in_zellij() { [[ -n "${ZELLIJ:-}" ]]; }
+
+session_name() {
+  local dir="$1" base hash
+  base="$(basename "$dir" | tr -c 'A-Za-z0-9_-\n' '-')"
+  hash="$(printf '%s' "$dir" | shasum | cut -c1-6)"
+  echo "adoc-${base}-${hash}"
+}
+
+session_exists() { grep -qx "$1" <<<"$(zellij list-sessions --short --no-formatting 2>/dev/null)"; }
+
+# Text appended to Claude's system prompt so it knows the tools around it.
+claude_hint() {
+  local doc="${1:-}"
+  local s="You are running inside adoc-studio, a Zellij workspace where the user writes AsciiDoc in Helix next to you."
+  [[ -n "$doc" ]] && s+=" The document being written is ${doc}."
+  s+=" A live browser preview re-renders on every save, so edit files in place."
+  s+=" Useful commands: adoc lint FILE (Vale prose lint), adoc stats FILE, adoc pdf FILE (PDF with Mermaid diagrams)."
+  command -v eddie >/dev/null 2>&1 &&
+    s+=" Editor review marks from annotated PDFs are tracked by eddie: eddie status, eddie list FILE, eddie show ID, eddie fix ID, eddie resolve ID."
+  printf '%s' "$s"
+}
+
+# KDL string escaping for values put inside "..."
+kdl() { local v="${1//\\/\\\\}"; printf '%s' "${v//\"/\\\"}"; }
+
+claude_pane() {  # name cwd doc
+  local extra=""
+  if [[ "${ADOC_CLAUDE_HINT:-1}" != 0 ]]; then
+    extra=" {"$'\n'"                    args \"--append-system-prompt\" \"$(kdl "$(claude_hint "$3")")\""$'\n'"                }"
+  fi
+  printf '                pane name="%s" command="%s" cwd="%s" close_on_exit=true%s\n' \
+    "$1" "$(kdl "$CLAUDE_CMD")" "$(kdl "$2")" "$extra"
+}
+
+write_layout() {  # file dir doc n width term
+  local file="$1" dir="$2" doc="$3" n="$4" width="$5" term="$6" panes="" i target
+  for ((i = 1; i <= n; i++)); do panes+="$(claude_pane "claude ${i}" "$dir" "$doc")"$'\n'; done
+  target="${doc:-.}"
+  cat > "$file" <<EOF
+// generated by adoc studio; rewritten on each start
+layout {
+    cwd "$(kdl "$dir")"
+    default_tab_template {
+        pane size=1 borderless=true {
+            plugin location="zellij:tab-bar"
+        }
+        children
+        pane size=2 borderless=true {
+            plugin location="zellij:status-bar"
+        }
+    }
+    tab name="write" focus=true {
+        pane split_direction="vertical" {
+            pane split_direction="horizontal" size="$((100 - width))%" {
+                pane name="helix" command="$(kdl "$EDITOR_CMD")" focus=true {
+                    args "$(kdl "$target")"
+                }
+                pane name="terminal" size="${term}%" command="sh" {
+                    args "-c" "command -v eddie >/dev/null 2>&1 && eddie status 2>/dev/null; exec \${SHELL:-sh} -i"
+                }
+            }
+            pane stacked=true size="${width}%" {
+${panes}            }
+        }
+    }
+}
+EOF
+}
+
+cmd_studio() {
+  local n=1 width=40 term=25 fresh=0 preview=0 opt
+  OPTIND=1
+  while getopts ":c:w:t:pnh" opt; do
+    case "$opt" in
+      c) n="$OPTARG" ;; w) width="$OPTARG" ;; t) term="$OPTARG" ;;
+      p) preview=1 ;; n) fresh=1 ;; h) usage; exit 0 ;;
+      :) die "option -$OPTARG needs a value" ;; *) die "unknown option -$OPTARG (try: adoc help)" ;;
+    esac
+  done
+  shift $((OPTIND - 1))
+  [[ "$n" =~ ^[1-9][0-9]*$ ]] || die "-c expects a positive number"
+  [[ "$width" =~ ^[0-9]+$ && "$width" -ge 10 && "$width" -le 90 ]] || die "-w expects 10..90"
+  [[ "$term" =~ ^[0-9]+$ && "$term" -ge 5 && "$term" -le 90 ]] || die "-t expects 5..90"
+  need zellij; need "$EDITOR_CMD"; need "$CLAUDE_CMD"
+
+  local target="${1:-.}" dir doc=""
+  if [[ -d "$target" ]]; then
+    dir="$(cd "$target" && pwd -P)"
+  else
+    [[ "$target" == *.* ]] || target="$target.adoc"
+    if [[ ! -e "$target" ]]; then mkdir -p "$(dirname "$target")"; template "$target" > "$target"; fi
+    doc="$(abspath "$target")"
+    # Work from the repository root when there is one, else the file's folder.
+    dir="$(git -C "$(dirname "$doc")" rev-parse --show-toplevel 2>/dev/null || dirname "$doc")"
+  fi
+
+  local name layout
+  name="$(session_name "$dir")"
+  mkdir -p "$CACHE_ROOT/adoc-studio"
+  layout="$CACHE_ROOT/adoc-studio/$name.kdl"
+  write_layout "$layout" "$dir" "$doc" "$n" "$width" "$term"
+  [[ -n "$doc" && "$preview" == 1 ]] && cmd_preview "$doc"
+  cd "$dir"
+
+  if in_zellij; then   # don't nest: open the workspace as a new tab
+    exec zellij action new-tab --layout "$layout" --cwd "$dir" --name "$(basename "${doc:-$dir}")"
+  fi
+  if session_exists "$name"; then
+    if ((fresh)); then zellij delete-session --force "$name" >/dev/null 2>&1 || true
+    else exec zellij attach "$name"; fi
+  fi
+  zellij delete-session "$name" >/dev/null 2>&1 || true   # clear a dead session with the same name
+  exec zellij --session "$name" --new-session-with-layout "$layout"
+}
+
+# Focus the Claude stack in the current tab so a new stacked pane joins it rather
+# than whichever pane (Helix, terminal) has focus. Prints the next pane number.
+focus_claude_stack() {
+  local out id next
+  out="$(zellij action list-panes --json --state 2>/dev/null | CLAUDE_CMD="$CLAUDE_CMD" python3 -I -c '
+import json, os, sys
+cmd = os.path.basename(os.environ["CLAUDE_CMD"].split()[0])
+panes = json.load(sys.stdin)
+cur = next((p for p in panes if p["is_focused"] and not p["is_plugin"]), None)
+tab = cur["tab_id"] if cur else None
+mine = [p for p in panes if not p["is_plugin"] and not p["is_floating"]
+        and p["tab_id"] == tab and not p["exited"]
+        and os.path.basename((p.get("terminal_command") or "").split(" ")[0]) == cmd]
+print((mine[-1]["id"] if mine else ""), len(mine) + 1)
+' 2>/dev/null || true)"
+  id="${out%% *}"; next="${out##* }"
+  [[ -n "$id" ]] && zellij action focus-pane-id "terminal_$id" >/dev/null 2>&1 || true
+  echo "${next:-1}"
+}
+
+claude_args() {
+  [[ "${ADOC_CLAUDE_HINT:-1}" != 0 ]] && printf '%s\0%s\0' --append-system-prompt "$(claude_hint "${1:-}")"
+  return 0
+}
+
+cmd_claude() {
+  in_zellij || die "'claude' adds a pane to a running studio; start one with: adoc studio"
+  local n="${1:-1}" i k args=()
+  [[ "$n" =~ ^[1-9][0-9]*$ ]] || die "claude expects a positive number"
+  while IFS= read -r -d '' a; do args+=("$a"); done < <(claude_args "${ADOC_DOC:-}")
+  for ((i = 1; i <= n; i++)); do
+    k="$(focus_claude_stack)"
+    zellij run --stacked --close-on-exit --name "claude ${k}" --cwd "$PWD" -- "$CLAUDE_CMD" ${args[@]+"${args[@]}"} >/dev/null
+    sleep 0.2
+  done
+}
+
+cmd_float() {
+  in_zellij || die "'float' must run inside a studio (zellij) session"
+  local args=()
+  while IFS= read -r -d '' a; do args+=("$a"); done < <(claude_args "${ADOC_DOC:-}")
+  zellij run --floating --close-on-exit --name "claude (float)" --cwd "$PWD" \
+    --width 80% --height 80% -x 10% -y 10% -- "$CLAUDE_CMD" ${args[@]+"${args[@]}"} >/dev/null
+}
+
+cmd_eddie() {
+  need eddie
+  # Without a review the browser exits at once; say why instead of flashing a pane.
+  if [[ -n "${1:-}" ]] && ! eddie list "$1" --json >/dev/null 2>&1; then
+    echo "eddie: no review for $(basename "$1") yet. Map an annotated PDF first:"
+    echo "  eddie open $1 <annotated.pdf>"
+    return 0
+  fi
+  in_zellij || exec eddie tui ${1:+"$1"}
+  zellij run --floating --close-on-exit --name "eddie" --cwd "$PWD" \
+    --width 90% --height 85% -x 5% -y 5% -- eddie tui ${1:+"$1"} >/dev/null
+}
+
+# ---------------------------------------------------------------- main
+
+case "${1:-}" in
+  preview) shift; cmd_preview "$@" ;;
+  pdf)     shift; cmd_pdf "$@" ;;
+  lint)    shift; cmd_lint "$@" ;;
+  stats)   shift; cmd_stats "$@" ;;
+  studio)  shift; cmd_studio "$@" ;;
+  claude)  shift; cmd_claude "$@" ;;
+  float)   shift; cmd_float ;;
+  eddie)   shift; cmd_eddie "$@" ;;
+  sessions) zellij list-sessions --short --no-formatting 2>/dev/null | grep '^adoc-' || echo "no studio sessions" ;;
+  kill)
+    shift; t="${1:-.}"
+    if [[ -d "$t" ]]; then d="$(cd "$t" && pwd -P)"
+    else d="$(git -C "$(dirname "$t")" rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$t")" && pwd -P))"; fi
+    zellij delete-session --force "$(session_name "$d")" ;;
+  new)     shift; NEW=1 open_in_editor "${1:-}" ;;
+  -v|--version|version) echo "adoc-studio $VERSION" ;;
+  -h|--help|help) usage ;;
+  *) open_in_editor "${1:-}" ;;
+esac

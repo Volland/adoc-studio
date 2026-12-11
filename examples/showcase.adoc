@@ -1,0 +1,71 @@
+= adoc-studio showcase
+:toc:
+:icons: font
+:experimental:
+:source-highlighter: rouge
+:imagesdir: images
+:mermaid-theme: neutral
+
+Open this file with `adoc studio examples/showcase.adoc`, press kbd:[Space] kbd:[A] kbd:[p]
+for the live preview, then edit and save: the browser follows along.
+
+== Writing
+
+AsciiDoc gives you *bold*, _italic_, `monospace` and https://asciidoc.org[links].
+Harper underlines typos like this one: teh. Vale (kbd:[Space] kbd:[A] kbd:[l])
+flags prose that is very obviously weak.
+
+TIP: Change the image below, or the included chapter, and the preview refreshes too.
+
+image::pipeline.svg[Writing pipeline,480]
+
+[cols="1,3"]
+|===
+| Key | Action
+
+| kbd:[Space] kbd:[A] kbd:[p] | Live HTML preview
+| kbd:[Space] kbd:[A] kbd:[P] | PDF export, diagrams included
+| kbd:[Space] kbd:[A] kbd:[c] | Another Claude Code pane in the stack
+|===
+
+== Diagrams
+
+.How a save reaches the browser
+[mermaid]
+----
+sequenceDiagram
+  participant H as Helix
+  participant S as adoc-live
+  participant B as Browser
+  H->>H: :w
+  B->>S: poll change stamp
+  S-->>B: changed
+  B->>S: reload
+  S->>S: asciidoctor render
+  S-->>B: new page, same scroll position
+----
+
+.The studio layout
+[mermaid]
+----
+flowchart LR
+  subgraph Left
+    direction TB
+    H[Helix] --- T[Terminal]
+  end
+  subgraph Right [Claude stack]
+    direction TB
+    C1[claude 1] --- C2[claude 2]
+  end
+  Left --- Right
+----
+
+== Code
+
+[source,python]
+----
+def greet(name: str) -> str:
+    return f"Hello, {name}!"
+----
+
+include::chapter-review.adoc[]

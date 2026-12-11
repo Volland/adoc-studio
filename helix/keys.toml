@@ -1,0 +1,10 @@
+# AsciiDoc toolbox: Space A, then a key. Backed by the `adoc` command.
+[keys.normal.space.A]
+p = [":write", ":run-shell-command adoc preview \"%{buffer_name}\""]   # live HTML preview
+P = [":write", ":run-shell-command adoc pdf \"%{buffer_name}\""]       # PDF export + open
+l = [":write", ":sh adoc lint \"%{buffer_name}\""]                     # Vale prose lint
+s = ":sh adoc stats \"%{buffer_name}\""                                # words / reading time
+c = ":run-shell-command env ADOC_DOC=\"%{buffer_name}\" adoc claude"   # studio: add a Claude pane to the stack
+f = ":run-shell-command env ADOC_DOC=\"%{buffer_name}\" adoc float"    # studio: floating Claude pane
+e = ":sh eddie list \"%{buffer_name}\" --quiet 2>&1 | head -60"         # eddie: review marks on this file
+t = ":run-shell-command adoc eddie \"%{buffer_name}\""                 # studio: eddie review browser (floating)
